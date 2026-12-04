@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import aiohttp
 import pytest
 
-from custom_components.blinds_control.nice_protocol import NiceController
+from custom_components.blinds_control.nice_protocol import NiceController, check_members
 
 from .conftest import BASE_URL
 from .http_mock import MockHTTP, normalize_url
@@ -227,6 +227,90 @@ async def test_group_command_all_reacted(cli, group_list_xml, group_item_xml, de
         assert await cli.send_group_command("Office", "close", BASE_URL, USER, PASS) is True
         assert not any("devcmd" in u for u in requested_urls(m))
     assert "All blinds in the group reacted" in capsys.readouterr().out
+
+
+def _cli_status(status):
+    """A status dict in the CLI's shape from one in the integration's."""
+    position = status["position"]
+    return {"sta_code": status["status_code"], "pos_raw": "255" if position is None else str(position)}
+
+
+def test_member_check_matches_integration(cli):
+    """The CLI and the integration must judge every status combination alike."""
+    statuses = [None] + [
+        {"status_code": code, "position": position}
+        for code in ("01", "02", "03", "04", "05")
+        for position in (None, 0, 40, 60, 100)
+    ]
+    cases = 0
+    for command in ("open", "close", "stop"):
+        for was in statuses:
+            for now in statuses:
+                before = {} if was is None else {"1,01": was}
+                after = {} if now is None else {"1,01": now}
+                expected = check_members(command, ["1,01"], before, after)
+                missed, unknown = cli.check_members(
+                    command,
+                    ["1,01"],
+                    {k: _cli_status(v) for k, v in before.items()},
+                    {k: {"id": k, **_cli_status(v)} for k, v in after.items()},
+                )
+                assert ([d["id"] for d in missed], unknown) == (expected.missed, expected.unknown), (
+                    command, was, now)
+                cases += 1
+    assert cases == 3 * 26 * 26
+
+
+def _office_group_open(m, group_list_xml, group_item_xml, device_list_xml):
+    """An accepted open of group Office (1,01 and 1,0F), both closed before and after."""
+    both_closed = device_list_xml.replace('sta="04" pos="100"', 'sta="05" pos="0"')
+    m.get(GRPLST, status=200, body=group_list_xml)
+    m.get(DEVLST, status=200, body=both_closed, repeat=True)
+    m.get(f"{BASE_URL}/cgi/grpcmd.xml?req=R&num=1&dat=03000000", status=200, body="<nice><result>0</result></nice>")
+    m.get(f"{BASE_URL}/cgi/grpitm.xml?num=1", status=200, body=group_item_xml)
+
+
+async def test_group_command_continues_after_one_member_fails(cli, group_list_xml, group_item_xml, device_list_xml, capsys):
+    second = f"{BASE_URL}/cgi/devcmd.xml?adr=1&ept=0F&cmd=03"
+    with MockHTTP() as m:
+        _office_group_open(m, group_list_xml, group_item_xml, device_list_xml)
+        m.get(f"{BASE_URL}/cgi/devcmd.xml?adr=1&ept=01&cmd=03", status=500)
+        m.get(second, status=200, body="<ok/>")
+        assert await cli.send_group_command("Office", "open", BASE_URL, USER, PASS) is False
+        assert was_requested(m, second)
+    out = capsys.readouterr().out
+    assert "MBA 3 did not react and the direct OPEN failed" in out
+    assert "Office 3 did not react; sent OPEN to it directly" in out
+    assert "All blinds in the group reacted" not in out
+    log = Path(cli.DIAG_LOG).read_text()
+    assert "MBA 3 (1,01) did not react; direct re-send failed" in log
+
+
+async def test_group_command_reports_member_without_status(cli, group_list_xml, group_item_xml, device_list_xml, capsys):
+    """Office 3 vanishes from the device list: say so instead of calling it fine."""
+    without_office_3 = device_list_xml.replace('ept="0f"', 'ept="1f"').replace('sta="05" pos="0"', 'sta="04" pos="100"')
+    with MockHTTP() as m:
+        m.get(GRPLST, status=200, body=group_list_xml)
+        m.get(DEVLST, status=200, body=without_office_3, repeat=True)
+        m.get(f"{BASE_URL}/cgi/grpcmd.xml?req=R&num=1&dat=03000000", status=200, body="<nice><result>0</result></nice>")
+        m.get(f"{BASE_URL}/cgi/grpitm.xml?num=1", status=200, body=group_item_xml)
+        assert await cli.send_group_command("Office", "open", BASE_URL, USER, PASS) is True
+        assert not any("devcmd" in u for u in requested_urls(m))
+    out = capsys.readouterr().out
+    assert "Device 1,0F: no usable status" in out
+    assert "All blinds in the group reacted" not in out
+
+
+@pytest.mark.parametrize("body", ["<nice><result>1</result></nice>", "not xml at all"])
+async def test_group_command_refused_or_unreadable_is_not_retried(cli, group_list_xml, device_list_xml, body):
+    grpcmd = f"{BASE_URL}/cgi/grpcmd.xml?req=R&num=1&dat=03000000"
+    with MockHTTP() as m:
+        m.get(GRPLST, status=200, body=group_list_xml)
+        m.get(DEVLST, status=200, body=device_list_xml, repeat=True)
+        m.get(grpcmd, status=200, body=body, repeat=True)
+        assert await cli.send_group_command("Office", "open", BASE_URL, USER, PASS) is False
+        assert len(m.requests[("GET", normalize_url(grpcmd))]) == 1
+        assert not any("devcmd" in u or "grpitm" in u for u in requested_urls(m))
 
 
 # --- transient-connection retry -------------------------------------------------

@@ -1,7 +1,9 @@
 """Tests for the cover entities and status coordinator."""
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.blinds_control import cover as cover_module
 from custom_components.blinds_control.cover import (
@@ -9,6 +11,7 @@ from custom_components.blinds_control.cover import (
     BlindsGroupCover,
     NiceStatusCoordinator,
 )
+from custom_components.blinds_control.nice_protocol import NiceCommandError
 
 
 _coordinators: list[NiceStatusCoordinator] = []
@@ -115,6 +118,78 @@ async def test_set_position_moves_then_stops(hass, monkeypatch):
     assert ("1,01", "stop") in commands
 
 
+async def test_set_position_rejects_unknown_current_position(hass):
+    data = {"1,01": {"status_code": "01", "position": None}}
+    coordinator, controller = make_coordinator(hass, data=data)
+    cover = make_cover(coordinator, controller, "1,01")
+
+    with pytest.raises(ServiceValidationError, match="does not report its position"):
+        await cover.async_set_cover_position(position=50)
+    controller.send_command.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("position", "command"), [(100, "open"), (0, "close")])
+async def test_set_position_to_an_end_needs_no_known_position_and_no_timed_stop(hass, position, command):
+    data = {"1,01": {"status_code": "01", "position": None}}
+    coordinator, controller = make_coordinator(hass, data=data)
+    cover = make_cover(coordinator, controller, "1,01")
+
+    await cover.async_set_cover_position(position=position)
+    assert [call.args for call in controller.send_command.await_args_list] == [("1,01", command)]
+    assert cover._move_task is None
+
+
+@pytest.mark.parametrize(
+    ("status_code", "commands"),
+    [("01", []), ("02", [("1,01", "stop")])],
+)
+async def test_set_position_to_current_position_does_not_move(hass, status_code, commands):
+    """Already at the target: nothing to send, unless the blind is still travelling."""
+    data = {"1,01": {"status_code": status_code, "position": 40}}
+    coordinator, controller = make_coordinator(hass, data=data)
+    cover = make_cover(coordinator, controller, "1,01")
+
+    await cover.async_set_cover_position(position=40)
+    assert [call.args for call in controller.send_command.await_args_list] == commands
+
+
+@pytest.mark.parametrize("position", [-1, 101, None, "50", True])
+async def test_set_position_validates_range(hass, position):
+    data = {"1,01": {"status_code": "05", "position": 0}}
+    coordinator, controller = make_coordinator(hass, data=data)
+    cover = make_cover(coordinator, controller, "1,01")
+
+    with pytest.raises(ServiceValidationError, match="between 0 and 100"):
+        await cover.async_set_cover_position(position=position)
+    controller.send_command.assert_not_awaited()
+
+
+@pytest.mark.parametrize("command", ["open", "close", "stop"])
+async def test_cover_command_failure_is_raised(hass, command, caplog):
+    data = {"1,01": {"status_code": "05", "position": 0}}
+    coordinator, controller = make_coordinator(hass, data=data)
+    controller.send_command.side_effect = aiohttp.ClientConnectionError("offline")
+    cover = make_cover(coordinator, controller, "1,01")
+
+    with pytest.raises(HomeAssistantError, match=f"Could not send '{command}' to MBA 3: offline"):
+        await getattr(cover, f"async_{command}_cover")()
+    assert f"Error sending '{command}' to blinds MBA 3" in caplog.text
+
+
+async def test_timed_stop_failure_is_raised(hass, monkeypatch):
+    data = {"1,01": {"status_code": "05", "position": 0}}
+    coordinator, controller = make_coordinator(hass, data=data)
+    controller.send_command.side_effect = [None, aiohttp.ClientConnectionError("offline")]
+    cover = make_cover(coordinator, controller, "1,01")
+
+    async def fake_sleep(duration):
+        pass
+
+    monkeypatch.setattr("custom_components.blinds_control.cover.asyncio.sleep", fake_sleep)
+    with pytest.raises(HomeAssistantError, match="Could not send 'stop'"):
+        await cover.async_set_cover_position(position=50)
+
+
 def make_group(hass, coordinator, controller):
     group = BlindsGroupCover(
         name="Office",
@@ -155,7 +230,8 @@ async def test_group_cover_resends_to_members_that_missed(hass, monkeypatch, cap
     await group.async_open_cover()
     await group._verify_task
 
-    controller.resend_to_unresponsive.assert_awaited_once_with("1", "open", before)
+    controller.resend_to_unresponsive.assert_awaited_once()
+    assert controller.resend_to_unresponsive.await_args.args == ("1", "open", before)
     assert "1,01 did not react to 'open'" in caplog.text
 
 
@@ -174,14 +250,31 @@ async def test_group_cover_new_command_cancels_pending_check(hass, monkeypatch):
     assert controller.resend_to_unresponsive.await_args.args[1] == "stop"
 
 
+@pytest.mark.parametrize(
+    "error",
+    [NiceCommandError("Controller rejected group command 'open' (result 1)"), aiohttp.ClientConnectionError("offline")],
+)
+async def test_group_command_failure_is_raised_without_member_check(hass, error, caplog):
+    coordinator, controller = make_coordinator(hass)
+    controller.send_group_command.side_effect = error
+    group = make_group(hass, coordinator, controller)
+
+    with pytest.raises(HomeAssistantError, match="Could not send 'open' to group Office"):
+        await group.async_open_cover()
+    assert group._verify_task is None
+    controller.resend_to_unresponsive.assert_not_awaited()
+    assert "Error sending 'open' to group Office" in caplog.text
+
+
 async def test_setup_adds_every_entity_linked_to_controller(hass, caplog):
     """Every configured device and group must be added (HA 2026.9+ rejects via_device)."""
     from unittest.mock import patch
 
     from homeassistant.helpers import device_registry as dr
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     from custom_components.blinds_control import DOMAIN
+
+    from .conftest import MockConfigEntry
 
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -204,6 +297,9 @@ async def test_setup_adds_every_entity_linked_to_controller(hass, caplog):
     with patch(
         "custom_components.blinds_control.cover.NiceController.get_all_device_status",
         return_value=status,
+    ), patch(
+        "custom_components.blinds_control.cover.NiceController.get_group_members",
+        return_value=["1,01", "1,02"],
     ), patch("custom_components.blinds_control.cover.NiceController.cleanup"):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()

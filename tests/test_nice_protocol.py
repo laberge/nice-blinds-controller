@@ -1,13 +1,19 @@
 """Tests for the NiceController HTTP protocol layer."""
+import asyncio
 import base64
 
 import aiohttp
 import pytest
 
-from custom_components.blinds_control.nice_protocol import NiceController, unresponsive_members
+from custom_components.blinds_control.nice_protocol import (
+    NiceCommandError,
+    NiceController,
+    check_members,
+    unresponsive_members,
+)
 
 from .conftest import BASE_URL
-from .http_mock import MockHTTP
+from .http_mock import MockHTTP, normalize_url
 
 
 def make_controller(http_config):
@@ -145,6 +151,18 @@ def _status(code, position):
         ("open", _status("05", 0), _status("01", 30), False),
         ("stop", _status("02", 10), _status("02", 40), True),
         ("stop", _status("02", 10), _status("01", 40), False),
+        # Kept closing after "open": its position changed, but the wrong way.
+        ("open", _status("03", 70), _status("03", 50), True),
+        ("close", _status("02", 30), _status("02", 50), True),
+        # Already opening with no position reported: it is doing what was asked.
+        ("open", _status("02", None), _status("02", None), False),
+        ("close", _status("03", None), _status("03", None), False),
+        ("open", _status("02", 20), _status("02", 60), False),
+        # "Opening" frozen at one known position since before the command: stale.
+        ("open", _status("02", 40), _status("02", 40), True),
+        # At the limit by status, though no position is reported.
+        ("open", _status("05", 0), _status("04", None), False),
+        ("close", _status("04", 100), _status("05", None), False),
     ],
 )
 def test_unresponsive_members(command, before, after, missed):
@@ -154,6 +172,125 @@ def test_unresponsive_members(command, before, after, missed):
 
 def test_unresponsive_members_skips_devices_without_status():
     assert unresponsive_members("open", ["1,01", "1,02"], {}, {"1,01": _status("05", 0)}) == []
+
+
+def test_check_members_reports_what_it_cannot_judge():
+    before = {"1,02": _status("05", 0), "1,04": _status("05", 0)}
+    after = {
+        "1,02": _status("05", 0),   # unchanged: missed
+        "1,03": _status("01", 40),  # stopped part-way, no snapshot from before: cannot tell
+        "1,05": _status("03", 40),  # closing after "open": missed even without a snapshot
+    }
+    check = check_members("open", ["1,01", "1,02", "1,03", "1,04", "1,05"], before, after)
+    assert check.missed == ["1,02", "1,05"]
+    # 1,01 and 1,04 have no status after the command.
+    assert check.unknown == ["1,01", "1,03", "1,04"]
+
+    stop = check_members("stop", ["1,01", "1,05"], before, after)
+    assert (stop.missed, stop.unknown) == (["1,05"], ["1,01"])
+
+
+class _Gate:
+    """A recovery gate that withholds the re-send for chosen members."""
+
+    def __init__(self, controller, withhold=(), error=None):
+        self.controller, self.withhold, self.error = controller, withhold, error
+        self.members = None
+
+    def members_resolved(self, members):
+        self.members = members
+
+    async def send(self, device_id, command):
+        if self.error is not None:
+            raise self.error
+        if device_id in self.withhold:
+            return False
+        await self.controller.send_command(device_id, command)
+        return True
+
+
+def _group_of_two_closed(m, device_list_xml, group_item_xml):
+    """Group 1 holds 1,01 and 1,0F; both still report closed after an open."""
+    m.get(f"{BASE_URL}/cgi/grpitm.xml?num=1", status=200, body=group_item_xml)
+    m.get(
+        f"{BASE_URL}/cgi/devlst.xml",
+        status=200,
+        body=device_list_xml.replace('sta="04" pos="100"', 'sta="05" pos="0"'),
+    )
+    return {"1,01": _status("05", 0), "1,0F": _status("05", 0)}
+
+
+async def test_resend_continues_after_one_member_fails(http_config, device_list_xml, group_item_xml, caplog):
+    controller = make_controller(http_config)
+    second = f"{BASE_URL}/cgi/devcmd.xml?adr=1&ept=0F&cmd=03"
+    with MockHTTP() as m:
+        before = _group_of_two_closed(m, device_list_xml, group_item_xml)
+        m.get(f"{BASE_URL}/cgi/devcmd.xml?adr=1&ept=01&cmd=03", status=500)
+        m.get(second, status=200, body="<ok/>")
+        assert await controller.resend_to_unresponsive("1", "open", before) == ["1,0F"]
+        assert ("GET", normalize_url(second)) in m.requests
+    assert "could not re-send 'open' to 1,01" in caplog.text
+    await controller.cleanup()
+
+
+async def test_resend_goes_through_the_gate(http_config, device_list_xml, group_item_xml):
+    controller = make_controller(http_config)
+    with MockHTTP() as m:
+        before = _group_of_two_closed(m, device_list_xml, group_item_xml)
+        m.get(f"{BASE_URL}/cgi/devcmd.xml?adr=1&ept=0F&cmd=03", status=200, body="<ok/>")
+        gate = _Gate(controller, withhold={"1,01"})
+        assert await controller.resend_to_unresponsive("1", "open", before, gate=gate) == ["1,0F"]
+        assert gate.members == ["1,01", "1,0F"]
+        assert not any("ept=01" in str(url) for (_method, url) in m.requests)
+    await controller.cleanup()
+
+
+async def test_resend_lets_cancellation_through(http_config, device_list_xml, group_item_xml):
+    controller = make_controller(http_config)
+    with MockHTTP() as m:
+        before = _group_of_two_closed(m, device_list_xml, group_item_xml)
+        gate = _Gate(controller, error=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await controller.resend_to_unresponsive("1", "open", before, gate=gate)
+    await controller.cleanup()
+
+
+async def test_resend_reports_members_without_status(http_config, device_list_xml, group_item_xml, caplog):
+    controller = make_controller(http_config)
+    with MockHTTP() as m:
+        m.get(f"{BASE_URL}/cgi/grpitm.xml?num=1", status=200, body=group_item_xml)
+        m.get(f"{BASE_URL}/cgi/devlst.xml", status=200, body=device_list_xml.replace('ept="0f"', 'ept="1f"'))
+        assert await controller.resend_to_unresponsive("1", "close", {}) == []
+        assert not any("devcmd" in str(url) for (_method, url) in m.requests)
+    assert "no usable status for 1,0F" in caplog.text
+    await controller.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("<nice><result>1</result></nice>", "rejected group command 'open' \\(result 1\\)"),
+        ("not xml at all", "Unreadable answer"),
+    ],
+)
+async def test_send_group_command_refused_or_unreadable_raises_once(http_config, body, message):
+    controller = make_controller(http_config)
+    with MockHTTP() as m:
+        m.get(f"{BASE_URL}/cgi/grpcmd.xml?req=R&num=1&dat=03000000", status=200, body=body, repeat=True)
+        with pytest.raises(NiceCommandError, match=message):
+            await controller.send_group_command("1", "open")
+        m.assert_called_once()
+    await controller.cleanup()
+
+
+async def test_closed_controller_refuses_requests_and_opens_no_session(http_config):
+    controller = make_controller(http_config)
+    await controller.cleanup()
+    with MockHTTP() as m:
+        with pytest.raises(RuntimeError, match="closed"):
+            await controller.send_command("1,01", "open")
+        assert not m.requests
+    assert controller._http_session is None
 
 
 async def test_resend_to_unresponsive(http_config, device_list_xml, group_item_xml):

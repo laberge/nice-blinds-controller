@@ -6,3 +6,4 @@ __pycache__/
 htmlcov/
 .claude/
 .DS_Store
+.project-map/

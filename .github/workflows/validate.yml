@@ -3,8 +3,12 @@ name: Validate
 on:
   push:
   pull_request:
+  workflow_dispatch:
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "17 7 * * *"
+
+permissions:
+  contents: read
 
 jobs:
   validate:
@@ -18,13 +22,74 @@ jobs:
           ignore: "brands"
 
   test:
+    name: Home Assistant ${{ matrix.target }}
     runs-on: "ubuntu-latest"
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The minimum in hacs.json. It predates pytest-homeassistant, so it
+          # runs on the retired harness, pinned in requirements-test-legacy.txt.
+          - target: "2026.9.0"
+            harness: legacy
+          # Previous monthly release; move it forward by hand.
+          - target: "2026.11.3"
+            harness: official
+          - target: "2026.12.0"
+            harness: official
+          # Whatever is stable today, read from Home Assistant's version feed.
+          - target: stable
+            harness: official
     steps:
       - uses: "actions/checkout@v7"
       - uses: "actions/setup-python@v7"
         with:
           python-version: "3.14"
-      - name: Install test dependencies
-        run: pip install -r requirements-test.txt
-      - name: Run pytest
-        run: pytest
+          check-latest: true
+
+      - name: Resolve the Home Assistant release
+        run: |
+          version="$(python script/ci_env.py resolve "${{ matrix.target }}")"
+          echo "HA_VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Target ${{ matrix.target }} is Home Assistant ${version}"
+
+      - name: Install Home Assistant and its test harness at that exact version
+        run: |
+          mkdir -p artifacts
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.harness }}" = "legacy" ]; then
+            python -m pip install --report artifacts/install-report.json \
+              -r requirements-test-legacy.txt
+          else
+            python -m pip install --report artifacts/install-report.json \
+              -r requirements-test.txt \
+              "homeassistant==${HA_VERSION}" \
+              "pytest-homeassistant==${HA_VERSION}"
+          fi
+          python -m pip check
+
+      - name: Verify the installed versions
+        run: |
+          python script/ci_env.py verify "${HA_VERSION}" "${{ matrix.harness }}" \
+            --out artifacts/versions.json
+          echo "Tested environment: \`$(tr -d '\n' < artifacts/versions.json)\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run pytest with external sockets disabled
+        run: |
+          python -m pytest tests -q -ra --disable-socket --allow-unix-socket \
+            --junitxml=artifacts/pytest-results.xml
+
+      - name: Record installed dependencies
+        if: always()
+        run: |
+          mkdir -p artifacts
+          python -VV > artifacts/python-version.txt
+          python -m pip freeze --all > artifacts/dependency-freeze.txt
+
+      - uses: "actions/upload-artifact@v7"
+        if: always()
+        with:
+          name: test-${{ matrix.target }}
+          path: artifacts/
+          if-no-files-found: warn
