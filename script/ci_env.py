@@ -18,7 +18,7 @@ from pathlib import Path
 import platform
 import re
 import sys
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 STABLE_FEED = "https://version.home-assistant.io/stable.json"
 HARNESSES = {
@@ -30,7 +30,9 @@ MIN_PYTHON = (3, 14, 2)
 
 def resolve(target: str) -> str:
     if target == "stable":
-        with urlopen(STABLE_FEED, timeout=30) as response:
+        # The feed answers 403 to urllib's default User-Agent.
+        request = Request(STABLE_FEED, headers={"User-Agent": "ci-version-check"})
+        with urlopen(request, timeout=30) as response:
             target = json.load(response)["homeassistant"]["default"]
     if not re.fullmatch(r"\d{4}\.\d{1,2}\.\d+", target):
         raise SystemExit(f"Unexpected Home Assistant version: {target!r}")
