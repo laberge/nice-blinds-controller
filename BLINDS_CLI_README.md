@@ -52,7 +52,7 @@ Device names come from your controller's configuration and are matched case-inse
 ./blinds stop-group "Kitchen"  # Stop all blinds in a group
 ```
 
-Group commands execute at the hardware level, so all member devices move simultaneously. About six seconds later the CLI checks that every member reacted and sends the command directly to any blind that did not (logged in `~/.blinds-cli.log`).
+Group commands execute at the hardware level, so all member devices move simultaneously. About six seconds later the CLI checks that every member reacted and sends the command directly to any blind that did not (logged in `~/.blinds-cli.log`). A blind still moving the wrong way counts as not having reacted. If a direct re-send fails, the CLI names the blind, carries on with the others and exits non-zero. A member whose status cannot be read is reported as unknown. The check reads the controller's reported status; it does not confirm that a motor moved.
 
 ### Shell aliases (optional)
 

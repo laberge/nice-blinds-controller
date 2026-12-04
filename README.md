@@ -50,11 +50,15 @@ Devices and groups are stored in the config entry, so when you add devices or cr
 
 ### Position control
 
-Blinds support **set position (0–100%)**, but the Nice controller has no position-seeking command, so the integration positions by **timed movement**: it starts the blind moving and stops it after `move_time × (distance / 100)` seconds. For this to be accurate, set **Move time** to your blind's full open→close travel time. Current position is still read from the controller (so manual remote movements are reflected); only the *target* positioning is time-based.
+Blinds support **set position (0–100%)**, but the Nice controller has no position-seeking command, so the integration positions by **timed movement**: it starts the blind moving and stops it after `move_time × (distance / 100)` seconds. For this to be accurate, set **Move time** to your blind's full open→close travel time. Current position is still read from the controller (so manual remote movements are reflected); only the *target* positioning is time-based. 0% and 100% are sent as a plain close or open with no timing. An in-between position needs the blind to report where it is; if it does not, the action fails and asks you to open or close it fully first. Any newer command for the blind, or for a group it belongs to, cancels the pending timed stop.
 
 ### Groups
 
-Groups are created and managed in the **Nice controller's web UI** (`http://<controller-ip>/grp_list.htm`), not in this integration. Each enabled group appears as its own cover entity that triggers the controller's native group for simultaneous control of its members. Groups have no position feedback — they only open/close/stop. A few seconds after each group command the integration checks that every member reacted and sends the command directly to any blind that did not; each such re-send is logged as a warning.
+Groups are created and managed in the **Nice controller's web UI** (`http://<controller-ip>/grp_list.htm`), not in this integration. Each enabled group appears as its own cover entity that triggers the controller's native group for simultaneous control of its members. Groups have no position feedback — they only open/close/stop. A few seconds after each group command the integration checks that every member reacted and sends the command directly to any blind that did not; each such re-send is logged as a warning. The check reads the controller's reported status, so it is a best-effort repair rather than a confirmation that a motor moved. A command the controller rejects fails the action and is not re-sent.
+
+### Command order
+
+Commands sent through the integration go to the controller one at a time, in the order they arrive, and the newest command for a blind wins: a pending re-send or timed stop is dropped once a newer command has addressed that blind, directly or through any group it belongs to. This only covers commands sent through this integration. A wall remote, the Nice app, the controller's web UI and the `blinds` CLI act on the motors without the integration knowing, so a pending re-send or timed stop can still follow one of those. Group member lists are read at startup and after each group command; after changing a group's members on the controller, reload the integration so the new members are counted from the first command.
 
 ## Usage
 

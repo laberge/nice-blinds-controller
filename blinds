@@ -248,24 +248,53 @@ async def get_group_members(base_url: str, username: str, password: str, group_n
     return members
 
 
-def unresponsive_members(command: str, members: list, before: dict, after: dict):
-    """Return the group members (status dicts) that show no reaction to a group command."""
-    target = {"open": "100", "close": "0"}.get(command)
-    missed = []
+def check_members(command: str, members: list, before: dict, after: dict):
+    """Sort out which group members show no reaction to a group command.
+
+    Returns (missed, unknown): status dicts of members that show no sign of
+    following the command, and IDs of members whose reaction cannot be judged
+    from the status available. Same rules as check_members in the integration's
+    nice_protocol.py; it reads reported status, not an acknowledgement.
+    """
+    # Per command: target position, then the status while moving toward the
+    # target, while moving away from it, and at its limit.
+    target, toward, away, at_limit = {"open": ("100", "02", "03", "04"),
+                                      "close": ("0", "03", "02", "05")}.get(command, (None,) * 4)
+    missed, unknown = [], []
     for device_id in members:
         now = after.get(device_id)
         if now is None:
+            unknown.append(device_id)
             continue
+        status = now['sta_code']
         if command == "stop":
-            if now['sta_code'] in ("02", "03"):
+            if status in ("02", "03"):
                 missed.append(now)
             continue
-        was = before.get(device_id)
-        if was is None or now['pos_raw'] == target:
+        if now['pos_raw'] == target or status == at_limit:
             continue
-        if (was['sta_code'], was['pos_raw']) == (now['sta_code'], now['pos_raw']):
+        if status == away:
+            # Still travelling the other way, however far it has moved.
             missed.append(now)
-    return missed
+            continue
+        was = before.get(device_id)
+        if status == toward:
+            # Moving the right way. Only a status frozen at the same known
+            # position since before the command says otherwise.
+            if (was is not None and was['sta_code'] == toward
+                    and now['pos_raw'] != "255" and was['pos_raw'] == now['pos_raw']):
+                missed.append(now)
+            continue
+        if was is None:
+            unknown.append(device_id)
+        elif (was['sta_code'], was['pos_raw']) == (status, now['pos_raw']):
+            missed.append(now)
+    return missed, unknown
+
+
+def unresponsive_members(command: str, members: list, before: dict, after: dict):
+    """Return the group members (status dicts) that show no reaction to a group command."""
+    return check_members(command, members, before, after)[0]
 
 
 async def _status_by_id(base_url: str, username: str, password: str):
@@ -273,13 +302,25 @@ async def _status_by_id(base_url: str, username: str, password: str):
 
 
 async def resend_to_unresponsive(group_num: str, command: str, before: dict, base_url: str, username: str, password: str):
-    """Send the command directly to group members that ignored the group command."""
+    """Send the command directly to group members that ignored the group command.
+
+    Returns (resent, failed, unknown): status dicts of the members it was
+    re-sent to, (status dict, error) pairs for members whose re-send failed,
+    and IDs of members whose reaction could not be judged. One member's
+    failure does not stop the others.
+    """
     members = await get_group_members(base_url, username, password, group_num)
     after = await _status_by_id(base_url, username, password)
-    missed = unresponsive_members(command, members, before, after)
+    missed, unknown = check_members(command, members, before, after)
+    resent, failed = [], []
     for device in missed:
-        await send_command(base_url, username, password, device['id'], command)
-    return missed
+        try:
+            await send_command(base_url, username, password, device['id'], command)
+        except Exception as e:
+            failed.append((device, e))
+        else:
+            resent.append(device)
+    return resent, failed, unknown
 
 
 async def send_group_command(group_name: str, command: str, config_url: str, config_user: str, config_pass: str):
@@ -365,17 +406,28 @@ async def send_group_command(group_name: str, command: str, config_url: str, con
                 print(f"  … checking that every blind reacted")
                 await asyncio.sleep(GROUP_VERIFY_DELAY)
                 try:
-                    missed = await resend_to_unresponsive(group_num, command.lower(), before,
-                                                          config_url, config_user, config_pass)
+                    resent, failed, unknown = await resend_to_unresponsive(
+                        group_num, command.lower(), before, config_url, config_user, config_pass)
                 except Exception as e:
                     print(f"  ! Could not check the group's blinds: {e}")
                 else:
-                    for device in missed:
+                    for device in resent:
                         print(f"  ↻ {device['name']} did not react; sent {command.upper()} to it directly")
                         _diag(f"group {group['name']} {command}: {device['name']} ({device['id']}) "
                               f"did not react; re-sent directly")
-                    if not missed:
+                    for device, error in failed:
+                        print(f"  ✗ {device['name']} did not react and the direct {command.upper()} failed: {error}")
+                        _diag(f"group {group['name']} {command}: {device['name']} ({device['id']}) "
+                              f"did not react; direct re-send failed: {type(error).__name__}: {error}")
+                    for device_id in unknown:
+                        print(f"  ? Device {device_id}: no usable status, cannot tell whether it reacted")
+                    if failed:
+                        print(f"{'='*60}\n")
+                        return False
+                    if not resent and not unknown:
                         print(f"  ✓ All blinds in the group reacted")
+            else:
+                print(f"  ? Status could not be read before the command; not checking whether every blind reacted")
             print(f"{'='*60}\n")
             return True
         else:

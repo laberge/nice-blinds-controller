@@ -1,9 +1,10 @@
 """Nice HTTP controller for blind motors."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import logging
 import xml.etree.ElementTree as ET
-from typing import Any
+from typing import Any, Protocol
 
 import aiohttp
 
@@ -25,6 +26,13 @@ POSITION_UNKNOWN = "255"
 # Position a device ends at for each command.
 TARGET_POSITION = {"open": 100, "close": 0}
 
+# Per command: the status while moving toward its target, the status while
+# moving away from it, and the status at its limit.
+MOVEMENT = {
+    "open": (STATUS_OPENING, STATUS_CLOSING, STATUS_OPEN),
+    "close": (STATUS_CLOSING, STATUS_OPENING, STATUS_CLOSED),
+}
+
 # Group membership is a little-endian bitmask in the grpitm.xml `dat`
 # attribute; an endpoint's bit index is its number plus this offset.
 GROUP_MASK_BIT_OFFSET = 32
@@ -33,33 +41,90 @@ GROUP_MASK_BIT_OFFSET = 32
 _HTML_MARKERS = ("<!doctype html", "<html", "login", "password")
 
 
+class NiceCommandError(Exception):
+    """The controller answered a command without confirming it accepted it."""
+
+
+class RecoveryGate(Protocol):
+    """Decides whether a direct re-send to a group member may still go out."""
+
+    def members_resolved(self, members: list[str]) -> None:
+        """Receive the group's members as the controller reports them."""
+
+    async def send(self, device_id: str, command: str) -> bool:
+        """Send the command to one member; return False if it was withheld."""
+
+
+@dataclass
+class MemberCheck:
+    """How a group's members look a few seconds after a group command."""
+
+    # Members that show no sign of following the command.
+    missed: list[str] = field(default_factory=list)
+    # Members whose reaction cannot be judged from the status available.
+    unknown: list[str] = field(default_factory=list)
+
+
+def check_members(
+    command: str,
+    members: list[str],
+    before: dict[str, dict[str, Any]],
+    after: dict[str, dict[str, Any]],
+) -> MemberCheck:
+    """Sort out which group members show no reaction to a group command.
+
+    A group command is one broadcast on the motor bus, so a motor that misses
+    it never moves and nothing reports the miss. `before` and `after` are
+    status maps taken before the command and a few seconds after it. The
+    judgement rests on reported status only; it is not an acknowledgement
+    from the motor.
+    """
+    check = MemberCheck()
+    for device_id in members:
+        now = after.get(device_id)
+        if now is None:
+            check.unknown.append(device_id)
+            continue
+        status = now["status_code"]
+        if command == "stop":
+            if status in (STATUS_OPENING, STATUS_CLOSING):
+                check.missed.append(device_id)
+            continue
+
+        toward, away, at_limit = MOVEMENT[command]
+        if now["position"] == TARGET_POSITION[command] or status == at_limit:
+            continue
+        if status == away:
+            # Still travelling the other way, however far it has moved.
+            check.missed.append(device_id)
+            continue
+        was = before.get(device_id)
+        if status == toward:
+            # Moving the right way. Only a status frozen at the same known
+            # position since before the command says otherwise.
+            if (
+                was is not None
+                and was["status_code"] == toward
+                and now["position"] is not None
+                and was["position"] == now["position"]
+            ):
+                check.missed.append(device_id)
+            continue
+        if was is None:
+            check.unknown.append(device_id)
+        elif (was["status_code"], was["position"]) == (status, now["position"]):
+            check.missed.append(device_id)
+    return check
+
+
 def unresponsive_members(
     command: str,
     members: list[str],
     before: dict[str, dict[str, Any]],
     after: dict[str, dict[str, Any]],
 ) -> list[str]:
-    """Return the group members that show no reaction to a group command.
-
-    A group command is one broadcast on the motor bus, so a motor that misses
-    it never moves and nothing reports the miss. `before` and `after` are
-    status maps taken before the command and a few seconds after it.
-    """
-    missed = []
-    for device_id in members:
-        now = after.get(device_id)
-        if now is None:
-            continue
-        if command == "stop":
-            if now["status_code"] in (STATUS_OPENING, STATUS_CLOSING):
-                missed.append(device_id)
-            continue
-        was = before.get(device_id)
-        if was is None or now["position"] == TARGET_POSITION[command]:
-            continue
-        if (was["status_code"], was["position"]) == (now["status_code"], now["position"]):
-            missed.append(device_id)
-    return missed
+    """Return the group members that show no reaction to a group command."""
+    return check_members(command, members, before, after).missed
 
 
 class NiceController:
@@ -69,9 +134,12 @@ class NiceController:
         """Initialize with a config dict of base_url, username, password, timeout."""
         self.http_config = http_config
         self._http_session: aiohttp.ClientSession | None = None
+        self._closed = False
 
     async def _ensure_initialized(self) -> None:
         """Create the shared HTTP session on first use."""
+        if self._closed:
+            raise RuntimeError("The controller connection has been closed")
         if self._http_session is None:
             timeout = aiohttp.ClientTimeout(total=self.http_config.get("timeout", 10))
             self._http_session = aiohttp.ClientSession(timeout=timeout)
@@ -151,7 +219,12 @@ class NiceController:
             response.raise_for_status()
 
     async def send_group_command(self, group_num: str, command: str) -> None:
-        """Send an open/close/stop command to a controller group."""
+        """Send an open/close/stop command to a controller group.
+
+        Raises NiceCommandError when the controller rejects the command or
+        its answer is not XML. Success means the controller accepted the
+        broadcast, not that any motor acted on it.
+        """
         dat = GROUP_CMD_DATA.get(command)
         if dat is None:
             _LOGGER.error("Unknown command: %s", command)
@@ -166,11 +239,12 @@ class NiceController:
 
         try:
             result = ET.fromstring(text).findtext(".//result", "0")
-        except ET.ParseError:
-            _LOGGER.warning("Could not parse group command response")
-            return
+        except ET.ParseError as err:
+            raise NiceCommandError(
+                f"Unreadable answer to group command '{command}'; it may not have been carried out"
+            ) from err
         if result != "0":
-            _LOGGER.warning("Group command '%s' returned result: %s", command, result)
+            raise NiceCommandError(f"Controller rejected group command '{command}' (result {result})")
 
     async def get_group_members(self, group_num: str) -> list[str]:
         """Return the "adr,ept" IDs of the devices in a controller group."""
@@ -192,19 +266,44 @@ class NiceController:
         return members
 
     async def resend_to_unresponsive(
-        self, group_num: str, command: str, before: dict[str, dict[str, Any]]
+        self,
+        group_num: str,
+        command: str,
+        before: dict[str, dict[str, Any]],
+        *,
+        gate: RecoveryGate | None = None,
     ) -> list[str]:
         """Send `command` directly to group members that ignored a group command.
 
         Call a few seconds after send_group_command, with the status map from
-        before it. Returns the device IDs the command was re-sent to.
+        before it. Returns the device IDs the command was re-sent to. A member
+        whose re-send fails is logged and skipped; the rest still get theirs.
+        `gate`, when given, sends each re-send and may withhold it.
         """
         members = await self.get_group_members(group_num)
+        if gate is not None:
+            gate.members_resolved(members)
         after = await self.get_all_device_status()
-        missed = unresponsive_members(command, members, before, after)
-        for device_id in missed:
-            await self.send_command(device_id, command)
-        return missed
+        check = check_members(command, members, before, after)
+        if check.unknown:
+            _LOGGER.warning(
+                "Group %s: no usable status for %s, so cannot tell whether '%s' reached them",
+                group_num, ", ".join(check.unknown), command,
+            )
+
+        resent = []
+        for device_id in check.missed:
+            try:
+                if gate is None:
+                    await self.send_command(device_id, command)
+                elif not await gate.send(device_id, command):
+                    _LOGGER.debug("Not re-sending '%s' to %s: a newer command replaced it", command, device_id)
+                    continue
+            except Exception as err:
+                _LOGGER.warning("Group %s: could not re-send '%s' to %s: %s", group_num, command, device_id, err)
+                continue
+            resent.append(device_id)
+        return resent
 
     async def test_connection(self) -> bool:
         """Return True if the controller base URL is reachable."""
@@ -306,7 +405,8 @@ class NiceController:
         return groups
 
     async def cleanup(self) -> None:
-        """Close the shared HTTP session."""
+        """Close the shared HTTP session for good; later requests raise."""
+        self._closed = True
         if self._http_session is not None:
             await self._http_session.close()
             self._http_session = None

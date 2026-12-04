@@ -1,15 +1,24 @@
 """Shared fixtures for the Nice Blinds Controller tests."""
 import pytest
 
-pytest_plugins = "pytest_homeassistant_custom_component"
+try:
+    from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+except ImportError:
+    # The retired harness, used only to test the minimum supported Home
+    # Assistant release (requirements-test-legacy.txt).
+    from pytest_homeassistant_custom_component.common import (
+        MockConfigEntry,
+        async_fire_time_changed,
+    )
+
+    @pytest.fixture(autouse=True)
+    def auto_enable_custom_integrations(enable_custom_integrations):
+        """Enable loading of the custom integration in every test."""
+        yield
+
+__all__ = ["BASE_URL", "MockConfigEntry", "async_fire_time_changed"]
 
 BASE_URL = "http://controller.test"
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):
-    """Enable loading of the custom integration in every test."""
-    yield
 
 
 @pytest.fixture

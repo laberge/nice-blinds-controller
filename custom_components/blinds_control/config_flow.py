@@ -245,7 +245,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             if action == "refresh":
                 return await self.async_step_refresh_devices()
             elif action == "done":
-                return self.async_create_entry(title="", data={})
+                return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
         device_count = len(self._devices)
         group_count = len(self._groups)
@@ -300,7 +300,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 )
 
                 # Reload the integration to apply changes
-                await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+                if not await self.hass.config_entries.async_reload(self.config_entry.entry_id):
+                    raise RuntimeError(
+                        "The new devices and groups were saved, but the integration could not reload"
+                    )
 
                 # Update local state for menu display
                 self._devices = new_devices
@@ -308,7 +311,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
                 return self.async_create_entry(
                     title="",
-                    data={},
+                    data=dict(self.config_entry.options),
                     description="Successfully refreshed devices and groups. Integration has been reloaded."
                 )
 

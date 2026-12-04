@@ -1,4 +1,6 @@
 # Test/development dependencies for the Home Assistant integration.
-# pytest-homeassistant-custom-component pulls in a compatible pytest + homeassistant.
-pytest-homeassistant-custom-component
+# pytest-homeassistant is Home Assistant's own test harness; each release pins
+# the matching homeassistant. CI installs both at one exact version.
+# Never install it next to pytest-homeassistant-custom-component.
+pytest-homeassistant>=2026.11.0
 pre-commit

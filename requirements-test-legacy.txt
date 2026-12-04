@@ -1,0 +1,5 @@
+# Tests the minimum supported Home Assistant (hacs.json: 2026.9.0), which
+# predates pytest-homeassistant. Install into its own environment, never next
+# to requirements-test.txt.
+homeassistant==2026.9.0
+pytest-homeassistant-custom-component==0.13.363

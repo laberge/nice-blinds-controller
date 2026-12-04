@@ -5,6 +5,29 @@ All notable changes to the Nice Blinds Controller integration will be documented
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.14] - 2026-12-03
+
+### Fixed
+- **A newer command now always wins over older follow-up work.** Two things the integration does on a delay could act after you had already sent something else: the direct re-send to a group member that missed a broadcast, and the STOP that ends a timed position move. A group OPEN followed quickly by STOP could still re-send OPEN to a blind; setting 50% and then pressing Close could stop the blind part-way down. Every command issued through the integration now takes a place in one order per controller, shared by all blinds and groups. A delayed re-send or STOP goes out only if nothing newer has addressed that blind, whether the newer command was for the blind itself or for any group it belongs to. Commands are sent to the controller one at a time in the order they arrive, so a STOP pressed while an earlier command is still being sent lands after it.
+- **The member check after a group command looks at direction.** A blind still travelling the wrong way now counts as having missed the command, even though its position changed. A blind already moving the right way is left alone, even when it reports no position. A member with no usable status is reported as unknown instead of being silently skipped. If the direct re-send to one member fails, the others still get theirs.
+- **A group command the controller rejects now fails the action** instead of logging a warning and then re-sending the command to every member. The same applies when the controller's answer cannot be read.
+- **Failed commands fail the action.** Open, close, stop and set position used to log the error and report success. They now raise, so the UI and automations see the failure.
+- **Set position no longer treats an unknown position as closed.** Asking for an in-between position on a blind that reports no position now fails with a message telling you to open or close it fully first. 0% and 100% are sent as plain close and open (the motor stops at its own limit) and work with the position unknown. Asking for the position the blind is already at sends nothing.
+- **Startup with the controller offline no longer leaks an HTTP session** or logs a Home Assistant error about `ConfigEntryNotReady`. The first connection is now made by the integration itself before the cover platform loads, so Home Assistant retries cleanly until the controller answers. Sessions are also closed when setup is cancelled or the platform fails to load.
+- **Unload and reload stop all pending work.** Pending member checks and timed STOPs are cancelled and awaited before the HTTP session closes, and nothing can open a new session afterwards.
+- **Refresh Devices & Groups reports a failed reload.** It used to say it had succeeded. The newly discovered devices and groups are still saved in that case; the message says so.
+- The options flow no longer clears the entry's stored options when it finishes.
+
+### Changed
+- Setup reads each group's member list from the controller (`cgi/grpitm.xml`, one request per group), so the ordering above knows which blinds a group command addresses. If a list cannot be read, that group's commands cancel pending follow-up work for every blind until the next member check reads it.
+- `blinds` CLI group commands use the same direction-aware member check, report each member whose direct re-send failed (and exit non-zero), and name members whose status could not be read.
+- Tests moved to `pytest-homeassistant`, Home Assistant's own test harness, which replaces `pytest-homeassistant-custom-component`. CI installs Home Assistant and the harness at one exact version and fails if anything else got installed. It runs 2026.11.3, 2026.12.0 and the current stable release, plus the 2026.9.0 minimum on the old harness in a separate environment.
+
+### Known limits
+- Only commands sent through this integration are ordered. A wall remote, the Nice app, the controller's web UI and the `blinds` CLI talk to the motors without the integration knowing, so a pending re-send or timed STOP can still follow one of those.
+- The member check reads the controller's reported status, which can lag the motors. It is a best-effort repair, not a confirmation that a motor moved.
+- Group member lists are read at setup and again by each member check. After you add a blind to a group in the controller's web UI, the first command to that group does not yet count the new blind as addressed, so a timed stop already pending on it can still fire. Reload the integration after editing groups to avoid this.
+
 ## [1.9.13] - 2026-11-10
 
 ### Fixed
