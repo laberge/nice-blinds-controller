@@ -58,11 +58,17 @@ jobs:
         run: |
           mkdir -p artifacts
           python -m pip install --upgrade pip
+          # Home Assistant first, then the harness against the dependency
+          # versions that release shipped with, so nothing newer slips in.
+          python -m pip install "homeassistant==${HA_VERSION}"
+          constraints="$(python script/ci_env.py constraints)"
           if [ "${{ matrix.harness }}" = "legacy" ]; then
             python -m pip install --report artifacts/install-report.json \
+              -c "${constraints}" \
               -r requirements-test-legacy.txt
           else
             python -m pip install --report artifacts/install-report.json \
+              -c "${constraints}" \
               -r requirements-test.txt \
               "homeassistant==${HA_VERSION}" \
               "pytest-homeassistant==${HA_VERSION}"
