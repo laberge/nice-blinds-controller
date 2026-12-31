@@ -3,6 +3,8 @@
 
     ci_env.py resolve <target>            print the exact release for a target
                                           ("stable" or a version like 2026.12.0)
+    ci_env.py constraints                 print the path of the installed Home
+                                          Assistant's own dependency pins
     ci_env.py verify <version> <harness>  fail unless exactly that Home Assistant
                                           and only that test harness are installed
                                           (harness: official or legacy)
@@ -39,6 +41,21 @@ def resolve(target: str) -> str:
     return target
 
 
+def constraints() -> Path:
+    """Home Assistant ships the exact dependency versions it was released with.
+
+    Installing the test harness against them keeps a later release of a
+    dependency (habluetooth 10 removed what the harness patches) out of the
+    environment.
+    """
+    import homeassistant
+
+    path = Path(homeassistant.__file__).parent / "package_constraints.txt"
+    if not path.is_file():
+        raise SystemExit(f"Home Assistant's constraints file is missing: {path}")
+    return path
+
+
 def installed(package: str) -> str | None:
     try:
         return version(package)
@@ -73,6 +90,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("resolve").add_argument("target")
+    commands.add_parser("constraints")
     check = commands.add_parser("verify")
     check.add_argument("version")
     check.add_argument("harness", choices=sorted(HARNESSES))
@@ -81,6 +99,9 @@ def main() -> None:
 
     if args.command == "resolve":
         print(resolve(args.target))
+        return
+    if args.command == "constraints":
+        print(constraints())
         return
     text = json.dumps(verify(args.version, args.harness), indent=2)
     if args.out:
